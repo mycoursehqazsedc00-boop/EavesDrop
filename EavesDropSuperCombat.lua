@@ -182,6 +182,13 @@ function SC:NameFromGUID(guid)
 	if self.guidNameCache[guid] then
 		return self.guidNameCache[guid]
 	end
+	if self.hasClassicAPI and type(UnitNameFromGUID) == "function" then
+		local ok, name = pcall(UnitNameFromGUID, guid)
+		if ok and name and name ~= "" and name ~= UNKNOWNOBJECT and name ~= "Unknown" then
+			self:CacheGUIDName(guid, name)
+			return name
+		end
+	end
 	if UnitExists("target") and self:GetUnitGUIDSafe("target") == guid then
 		local name = UnitName("target")
 		if name and name ~= "" and name ~= UNKNOWNOBJECT and name ~= "Unknown" then
@@ -199,8 +206,71 @@ function SC:NameFromGUID(guid)
 	return guid
 end
 
-function SC:IsPet(guid)
-	return guid ~= nil and guid == self.petGUID
+local FLAG_GUARDIAN = 8192 -- 0x2000 (COMBATLOG_OBJECT_TYPE_GUARDIAN)
+local MASK_PET_OR_GUARDIAN = FLAG_PET + FLAG_GUARDIAN
+
+SC.guardianCache = {}
+SC.guardianCacheCount = 0
+
+local function IsNonZeroGuid(g)
+	return type(g) == "string" and g ~= "" and g ~= "0x0000000000000000"
+end
+
+function SC:IsOwnPetOrGuardian(guid, flags)
+	if not IsNonZeroGuid(guid) then return false end
+	if self.petGUID and guid == self.petGUID then return true end
+	if self.playerGUID and guid == self.playerGUID then return false end
+
+	-- CLEU flags (DPSLog / ClassicAPI): fast bitmask check for own pet or guardian
+	if flags and band(flags, FLAG_MINE) ~= 0 and band(flags, MASK_PET_OR_GUARDIAN) ~= 0 then
+		return true
+	end
+
+	local cached = self.guardianCache[guid]
+	if cached ~= nil then
+		return cached
+	end
+
+	if not self.playerGUID then return false end
+
+	local isMine = false
+	if CombatHub and type(CombatHub.GetOwnerGUID) == "function" then
+		isMine = (CombatHub:GetOwnerGUID(guid) == self.playerGUID)
+	else
+		local ownerGuid = nil
+		if self.hasNampower and type(GetUnitGUID) == "function" then
+			local ok, og = pcall(GetUnitGUID, guid .. "owner")
+			if ok and IsNonZeroGuid(og) then ownerGuid = og end
+		end
+		if (not ownerGuid) and self.hasSuperWoW and type(UnitExists) == "function" then
+			local ok, exists, og = pcall(UnitExists, guid .. "owner")
+			if ok and exists and IsNonZeroGuid(og) then ownerGuid = og end
+		end
+		if (not ownerGuid) and self.hasNampower and type(GetUnitField) == "function" then
+			local fields = { "summonedBy", "createdBy", "charmedBy" }
+			local i
+			for i = 1, 3 do
+				local ok, og = pcall(GetUnitField, guid, fields[i])
+				if ok and IsNonZeroGuid(og) then
+					ownerGuid = og
+					break
+				end
+			end
+		end
+		isMine = (ownerGuid == self.playerGUID)
+	end
+
+	if self.guardianCacheCount >= 300 then
+		self.guardianCache = {}
+		self.guardianCacheCount = 0
+	end
+	self.guardianCache[guid] = isMine
+	self.guardianCacheCount = self.guardianCacheCount + 1
+	return isMine
+end
+
+function SC:IsPet(guid, flags)
+	return self:IsOwnPetOrGuardian(guid, flags)
 end
 
 local SCHOOL_CAP_NAME = {
@@ -281,8 +351,8 @@ function SC:OnSpellDamage(isSelfEvent, targetGuid, casterGuid, spellId, amount, 
 	local isTargetPlayer = (self.playerGUID ~= nil and targetGuid == self.playerGUID)
 	local outgoing = isSelfEvent and (not isTargetPlayer)
 	local incoming = isTargetPlayer
-	local petOut   = (not isSelfEvent) and (self.petGUID ~= nil and casterGuid == self.petGUID) and db["PET"]
-	local petIn    = (not isSelfEvent) and (self.petGUID ~= nil and targetGuid == self.petGUID) and db["PET"]
+	local petOut   = (not isSelfEvent) and db["PET"] and self:IsOwnPetOrGuardian(casterGuid)
+	local petIn    = (not isSelfEvent) and db["PET"] and self:IsOwnPetOrGuardian(targetGuid)
 
 	if not (outgoing or incoming or petOut or petIn) then return end
 
@@ -325,8 +395,8 @@ function SC:OnAutoAttack(isSelfEvent, attackerGuid, targetGuid, totalDamage, hit
 
 	local outgoing = isSelfEvent or (self.playerGUID ~= nil and attackerGuid == self.playerGUID)
 	local incoming = (self.playerGUID ~= nil and targetGuid == self.playerGUID)
-	local petOut   = (not outgoing) and (self.petGUID ~= nil and attackerGuid == self.petGUID) and db["PET"]
-	local petIn    = (not incoming) and (self.petGUID ~= nil and targetGuid == self.petGUID) and db["PET"]
+	local petOut   = (not outgoing) and db["PET"] and self:IsOwnPetOrGuardian(attackerGuid)
+	local petIn    = (not incoming) and db["PET"] and self:IsOwnPetOrGuardian(targetGuid)
 	if not (outgoing or incoming or petOut or petIn) then return end
 
 	local isMiss = (band(hitInfo, HITINFO_MISS) ~= 0)
@@ -390,8 +460,8 @@ function SC:OnSpellMiss(isSelfEvent, casterGuid, targetGuid, spellId, missInfo)
 
 	local outgoing = isSelfEvent
 	local incoming = (not isSelfEvent) and (self.playerGUID ~= nil and targetGuid == self.playerGUID)
-	local petOut   = (not isSelfEvent) and (self.petGUID ~= nil and casterGuid == self.petGUID) and db["PET"]
-	local petIn    = (not isSelfEvent) and (self.petGUID ~= nil and targetGuid == self.petGUID) and db["PET"]
+	local petOut   = (not isSelfEvent) and db["PET"] and self:IsOwnPetOrGuardian(casterGuid)
+	local petIn    = (not isSelfEvent) and db["PET"] and self:IsOwnPetOrGuardian(targetGuid)
 
 	if outgoing then
 		self:Show(OUTGOING, miss, icon, db["TSPELL"], nil, self:NameFromGUID(targetGuid))
@@ -506,10 +576,13 @@ local DL_POWER_NAME = { [-2] = HEALTH, [0] = MANA, [1] = RAGE, [2] = FOCUS, [3] 
 
 function SC:DL_Name(guid, name)
 	if self.playerGUID and guid == self.playerGUID then return ParserLib_SELF end
-	return name or self:NameFromGUID(guid) or guid
+	if name and name ~= "" and name ~= UNKNOWNOBJECT then
+		return name
+	end
+	return self:NameFromGUID(guid) or guid
 end
 
-function SC:DL_Damage(srcGUID, srcName, dstGUID, dstName, spellId, spellName, school, amount, resisted, blocked, absorbed, isCrit, isGlancing, isCrushing, isMelee)
+function SC:DL_Damage(srcGUID, srcName, dstGUID, dstName, spellId, spellName, school, amount, resisted, blocked, absorbed, isCrit, isGlancing, isCrushing, isMelee, srcFlags, dstFlags)
 	amount = tonumber(amount) or 0
 	resisted, blocked, absorbed = tonumber(resisted) or 0, tonumber(blocked) or 0, tonumber(absorbed) or 0
 	local db = EavesDrop.db.profile
@@ -518,8 +591,8 @@ function SC:DL_Damage(srcGUID, srcName, dstGUID, dstName, spellId, spellName, sc
 	local isDstPlayer = (self.playerGUID ~= nil and dstGUID == self.playerGUID)
 	local outgoing = isSrcPlayer and (not isDstPlayer)
 	local incoming = isDstPlayer
-	local petOut   = (not isSrcPlayer) and (self.petGUID ~= nil and srcGUID == self.petGUID) and db["PET"]
-	local petIn    = (not isDstPlayer) and (self.petGUID ~= nil and dstGUID == self.petGUID) and db["PET"]
+	local petOut   = (not isSrcPlayer) and db["PET"] and self:IsOwnPetOrGuardian(srcGUID, srcFlags)
+	local petIn    = (not isDstPlayer) and db["PET"] and self:IsOwnPetOrGuardian(dstGUID, dstFlags)
 	if not (outgoing or incoming or petOut or petIn) then return end
 
 	local text = tostring(amount)
@@ -546,7 +619,7 @@ function SC:DL_Damage(srcGUID, srcName, dstGUID, dstName, spellId, spellName, sc
 	end
 end
 
-function SC:DL_Miss(srcGUID, srcName, dstGUID, dstName, spellId, missType, isMelee)
+function SC:DL_Miss(srcGUID, srcName, dstGUID, dstName, spellId, missType, isMelee, srcFlags, dstFlags)
 	local db = EavesDrop.db.profile
 	local miss = (missType and getglobal(missType)) or missType or MISS
 
@@ -554,8 +627,8 @@ function SC:DL_Miss(srcGUID, srcName, dstGUID, dstName, spellId, missType, isMel
 	local isDstPlayer = (self.playerGUID ~= nil and dstGUID == self.playerGUID)
 	local outgoing = isSrcPlayer and (not isDstPlayer)
 	local incoming = isDstPlayer
-	local petOut   = (not isSrcPlayer) and (self.petGUID ~= nil and srcGUID == self.petGUID) and db["PET"]
-	local petIn    = (not isDstPlayer) and (self.petGUID ~= nil and dstGUID == self.petGUID) and db["PET"]
+	local petOut   = (not isSrcPlayer) and db["PET"] and self:IsOwnPetOrGuardian(srcGUID, srcFlags)
+	local petIn    = (not isDstPlayer) and db["PET"] and self:IsOwnPetOrGuardian(dstGUID, dstFlags)
 	if not (outgoing or incoming or petOut or petIn) then return end
 
 	local icon
@@ -647,6 +720,28 @@ function SC:DL_DrainLeech(srcGUID, srcName, dstGUID, dstName, spellId, spellName
 	end
 end
 
+function SC:DL_DrainLeech(srcGUID, srcName, dstGUID, dstName, spellId, spellName, school, amount, powerType, extraAmount, isLeech)
+	amount = tonumber(amount) or 0
+	extraAmount = tonumber(extraAmount) or 0
+	powerType = tonumber(powerType)
+	local db = EavesDrop.db.profile
+	local element = self:SchoolConstFromMask(school)
+	local _, icon = self:SpellNameIcon(spellId)
+
+	-- powerType -2 = Health (matches stock EavesDrop drain/leech behavior)
+	if powerType == -2 then
+		if self.playerGUID and srcGUID == self.playerGUID then
+			self:Show(OUTGOING, tostring(amount), icon, EavesDrop:SpellColor(db["TSPELL"], element), nil, self:DL_Name(dstGUID, dstName))
+			if isLeech and extraAmount >= (db["HFILTER"] or 0) then
+				local statInfo = { type = "heal", skill = spellName or ("Spell #" .. tostring(spellId or 0)), amount = extraAmount, isCrit = false, icon = icon }
+				self:Show(INCOMING, "+" .. tostring(extraAmount), icon, db["PHEAL"], statInfo, self:DL_Name(dstGUID, dstName))
+			end
+		elseif self.playerGUID and dstGUID == self.playerGUID then
+			self:Show(INCOMING, "-" .. tostring(amount), icon, EavesDrop:SpellColor(db["PSPELL"], element), nil, self:DL_Name(srcGUID, srcName))
+		end
+	end
+end
+
 function SC:DL_Aura(dstGUID, spellId, spellName, auraType, applied)
 	if not self.playerGUID or dstGUID ~= self.playerGUID then return end
 	local resolvedName, icon = self:SpellNameIcon(spellId)
@@ -719,14 +814,14 @@ function SC:OnCombatLogEvent()
 
 	if sub == "SWING_DAMAGE" then
 		-- p1=amount, p2=overkill, p3=school, p4=resisted, p5=blocked, p6=absorbed, p7=critical, p8=glancing, p9=crushing
-		self:DL_Damage(srcGUID, srcName, dstGUID, dstName, nil, nil, p3, p1, p4, p5, p6, (p7 and true or false), (p8 and true or false), (p9 and true or false), true)
+		self:DL_Damage(srcGUID, srcName, dstGUID, dstName, nil, nil, p3, p1, p4, p5, p6, (p7 and true or false), (p8 and true or false), (p9 and true or false), true, srcFlags, dstFlags)
 	elseif sub == "SPELL_DAMAGE" or sub == "RANGE_DAMAGE" or sub == "SPELL_PERIODIC_DAMAGE" or sub == "DAMAGE_SHIELD" or sub == "DAMAGE_SPLIT" then
 		-- p1=spellId, p2=spellName, p3=spellSchool, p4=amount, p5=overkill, p6=school, p7=resisted, p8=blocked, p9=absorbed, p10=critical
-		self:DL_Damage(srcGUID, srcName, dstGUID, dstName, p1, p2, p6 or p3, p4, p7, p8, p9, (p10 and true or false), false, false, false)
+		self:DL_Damage(srcGUID, srcName, dstGUID, dstName, p1, p2, p6 or p3, p4, p7, p8, p9, (p10 and true or false), false, false, false, srcFlags, dstFlags)
 	elseif sub == "SWING_MISSED" then
-		self:DL_Miss(srcGUID, srcName, dstGUID, dstName, nil, p1, true)
+		self:DL_Miss(srcGUID, srcName, dstGUID, dstName, nil, p1, true, srcFlags, dstFlags)
 	elseif sub == "SPELL_MISSED" or sub == "RANGE_MISSED" or sub == "SPELL_PERIODIC_MISSED" or sub == "DAMAGE_SHIELD_MISSED" then
-		self:DL_Miss(srcGUID, srcName, dstGUID, dstName, p1, p4, false)
+		self:DL_Miss(srcGUID, srcName, dstGUID, dstName, p1, p4, false, srcFlags, dstFlags)
 	elseif sub == "SPELL_HEAL" or sub == "SPELL_PERIODIC_HEAL" then
 		-- p1=spellId, p2=spellName, p3=spellSchool, p4=amount, p5=overhealing, p6=absorbed, p7=critical
 		self:DL_Heal(srcGUID, srcName, dstGUID, dstName, p1, p2, p4, p5, (p7 and true or false))
@@ -736,6 +831,8 @@ function SC:OnCombatLogEvent()
 	elseif sub == "SPELL_DRAIN" or sub == "SPELL_PERIODIC_DRAIN" then
 		-- p1=spellId, p2=spellName, p3=spellSchool, p4=amount, p5=powerType, p6=extraAmount
 		self:DL_DrainLeech(srcGUID, srcName, dstGUID, dstName, p1, p2, p3, p4, p5, p6, false)
+	elseif sub == "SPELL_LEECH" or sub == "SPELL_PERIODIC_LEECH" then
+		self:DL_DrainLeech(srcGUID, srcName, dstGUID, dstName, p1, p2, p3, p4, p5, p6, true)
 	elseif sub == "SPELL_LEECH" or sub == "SPELL_PERIODIC_LEECH" then
 		-- p1=spellId, p2=spellName, p3=spellSchool, p4=amount, p5=powerType, p6=extraAmount
 		self:DL_DrainLeech(srcGUID, srcName, dstGUID, dstName, p1, p2, p3, p4, p5, p6, true)
@@ -903,7 +1000,7 @@ function SC:InitNampower()
 			SC:NoteSelfDamage(arg1)
 		elseif event == "SPELL_DAMAGE_EVENT_OTHER" then
 			SC:OnSpellDamage(false, arg1, arg2, arg3, arg4, arg5, arg6, arg7)
-			if SC.petGUID and arg2 == SC.petGUID then SC:NoteSelfDamage(arg1) end
+			if SC:IsOwnPetOrGuardian(arg2) then SC:NoteSelfDamage(arg1) end
 		elseif event == "SPELL_MISS_SELF" then
 			SC:OnSpellMiss(true, arg1, arg2, arg3, arg4)
 		elseif event == "SPELL_MISS_OTHER" then
@@ -914,7 +1011,7 @@ function SC:InitNampower()
 			SC:NoteSelfDamage(arg2)
 		elseif event == "AUTO_ATTACK_OTHER" then
 			SC:OnAutoAttack(false, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
-			if SC.petGUID and arg1 == SC.petGUID then SC:NoteSelfDamage(arg2) end
+			if SC:IsOwnPetOrGuardian(arg1) then SC:NoteSelfDamage(arg2) end
 		elseif event == "SPELL_HEAL_BY_SELF" then
 			SC:OnHealBySelf(arg1, arg2, arg3, arg4, arg5, arg6)
 		elseif event == "SPELL_HEAL_ON_SELF" then

@@ -51,7 +51,7 @@ local function attachToCombatHub(SC)
             "AUTO_ATTACK_OTHER",
         }
         CombatHub:Subscribe("EavesDrop_Self", "EavesDrop (Self)", selfEvents, dispatch, nil)
-        CombatHub:Subscribe("EavesDrop_Other", "EavesDrop (Filtered Other)", otherEvents, dispatch, "self_or_pet")
+        CombatHub:Subscribe("EavesDrop_Other", "EavesDrop (Filtered Other)", otherEvents, dispatch, "self_pet_or_guardian")
     end
 end
 
