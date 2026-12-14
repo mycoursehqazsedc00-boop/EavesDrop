@@ -108,6 +108,24 @@ function SC:DetectMods()
 		if not name and self.hasSuperWoW then
 			name, icon = tryResolve(SpellInfo, spellId)
 		end
+		if (not name or not icon) and self.hasNampower then
+			if not name and type(GetSpellNameAndRankForId) == "function" then
+				local ok, n = pcall(GetSpellNameAndRankForId, spellId)
+				if ok and n and n ~= "" then name = n end
+			end
+			if not icon and type(GetSpellRecField) == "function" and type(GetSpellIconTexture) == "function" then
+				local okId, iconId = pcall(GetSpellRecField, spellId, "spellIconID")
+				if okId and iconId and iconId > 0 then
+					local okTex, tex = pcall(GetSpellIconTexture, iconId)
+					if okTex and tex and tex ~= "" then
+						if not string.find(tex, "\\", 1, true) then
+							tex = "Interface\\Icons\\" .. tex
+						end
+						icon = tex
+					end
+				end
+			end
+		end
 		if name then
 			spellCache[spellId] = { name = name, icon = icon }
 		else
@@ -979,9 +997,19 @@ function SC:InitNampower()
 	UnregisterChatEvents(REPLACED_EVENTS_BASE)
 	UnregisterChatEvents(REPLACED_EVENTS_HEAL_GAIN)
 
-	if type(SetCVar) == "function" then
+	-- Deprecated in Nampower 4.5.0+ (removed in 5.0.0/5.0.1); only needed on < 4.5.0
+	local needLegacyCvars = true
+	if type(GetNampowerVersion) == "function" then
+		local major, minor = GetNampowerVersion()
+		major, minor = tonumber(major) or 0, tonumber(minor) or 0
+		if major > 4 or (major == 4 and minor >= 5) then
+			needLegacyCvars = false
+		end
+	end
+	if needLegacyCvars and type(SetCVar) == "function" and type(GetCVar) == "function" then
 		for _, cvar in ipairs({ "NP_EnableAutoAttackEvents", "NP_EnableSpellHealEvents", "NP_EnableSpellEnergizeEvents" }) do
-			if GetCVar(cvar) == "0" then SetCVar(cvar, "1") end
+			local ok, val = pcall(GetCVar, cvar)
+			if ok and val == "0" then pcall(SetCVar, cvar, "1") end
 		end
 	end
 
